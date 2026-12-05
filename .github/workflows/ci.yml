@@ -242,6 +242,54 @@ jobs:
           scan-ref: .venv
           format: spdx-json
           output: sbom.spdx.json
+      - name: Drop pip's record of the setuptools it does not carry
+        # pip ships a manifest of what it vendors (pip/_vendor/bom.cdx.json)
+        # and Trivy reports each entry as a package. Seventeen of them are
+        # real copies of real libraries (urllib3, requests, msgpack, ...) and
+        # stay in the SBOM. The eighteenth says "setuptools 70.3.0", but pip
+        # carries one module of it, pkg_resources, and none of the downloader,
+        # sdist or wheel code that setuptools advisories are filed against.
+        # The version is pip's to change, not this repository's, so the
+        # record produced findings nobody here could act on.
+        #
+        # Only that one record goes, and only while all of this holds:
+        #   - setuptools itself is not installed (an installed copy is a real
+        #     package and is reported from its own metadata);
+        #   - pip still vendors nothing of setuptools but pkg_resources;
+        #   - the record's version is the one pip's manifest declares.
+        # If pip starts carrying more of setuptools the step fails, so the
+        # exclusion is looked at again rather than left to hide something.
+        #
+        # What this gives up: an advisory against pkg_resources itself is
+        # published under setuptools, and would not show for pip's copy.
+        run: |
+          set -euo pipefail
+          site=$(echo .venv/lib/python*/site-packages)
+          vendor="$site/pip/_vendor"
+          if compgen -G "$site/setuptools-*.dist-info" > /dev/null; then
+            echo "setuptools is installed; leaving the SBOM as Trivy wrote it"
+            exit 0
+          fi
+          version=$(jq -r '[.components[] | select(.name == "setuptools") | .version][0] // empty' "$vendor/bom.cdx.json")
+          if [ -z "$version" ]; then
+            echo "pip no longer declares a vendored setuptools; this step can be removed"
+            exit 0
+          fi
+          if [ -e "$vendor/setuptools" ] || [ ! -d "$vendor/pkg_resources" ]; then
+            echo "::error::pip's vendored setuptools is no longer just pkg_resources; review this exclusion"
+            exit 1
+          fi
+          jq --arg v "$version" '
+            [.packages[] | select(.name == "setuptools" and .versionInfo == $v) | .SPDXID] as $gone
+            | .packages |= map(select(.SPDXID as $id | $gone | index($id) | not))
+            | .relationships |= map(select(
+                (.spdxElementId as $a | $gone | index($a) | not)
+                and (.relatedSpdxElement as $b | $gone | index($b) | not)))
+          ' sbom.spdx.json > sbom.filtered.json
+          before=$(jq '.packages | length' sbom.spdx.json)
+          after=$(jq '.packages | length' sbom.filtered.json)
+          echo "dropped $((before - after)) record(s) of pip's vendored setuptools $version"
+          mv sbom.filtered.json sbom.spdx.json
       - name: Name the document and check it is not empty
         # Trivy names the SBOM after the path it scanned; the SBOM service
         # keys documents by name, so give it the project's. The lockfile
